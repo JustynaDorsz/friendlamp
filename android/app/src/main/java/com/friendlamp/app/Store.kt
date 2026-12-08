@@ -123,6 +123,16 @@ class Store(context: Context, profileKey: String? = null) {
         get() = string(mine("myHistory")) ?: "[]"
         set(v) = put(mine("myHistory"), v)
 
+    /** Sent and received counts from the server (see Lamp.refreshStats), as JSON. */
+    var stats: String?
+        get() = string(mine("stats"))
+        set(v) = put(mine("stats"), v)
+
+    /** True when a tap happened since the counts were fetched. */
+    var statsDirty: Boolean
+        get() = string(mine("statsDirty")) == "1"
+        set(v) = put(mine("statsDirty"), if (v) "1" else null)
+
     /** Who lit the lamp last: "me", "other", or "" for nobody. */
     var litBy: String
         get() = string(mine("litBy")) ?: ""
@@ -178,6 +188,11 @@ class Store(context: Context, profileKey: String? = null) {
         set(v) = put("litMinutes", v)
     val litMs: Long
         get() = litMinutes * 60_000L
+
+    /** Which period the counts at the bottom of the screen show (index into Lamp.PERIODS). */
+    var statsPeriod: Int
+        get() = int("statsPeriod", 0)
+        set(v) = put("statsPeriod", v)
 
     // ---------- App state ----------
 

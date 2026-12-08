@@ -226,6 +226,18 @@
                 android:text="Settings"
                 android:textColor="@color/ink"
                 android:textSize="15sp" />
+
+            <!-- Sent and received counts; tap to change the period -->
+            <LinearLayout
+                android:id="@+id/stats"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="22dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="10dp"
+                android:visibility="gone" />
         </LinearLayout>
 
     </LinearLayout>

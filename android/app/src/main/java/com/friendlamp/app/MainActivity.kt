@@ -34,6 +34,9 @@ class MainActivity : Activity() {
     /** What the profile chips currently show, so they are rebuilt only when it changes. */
     private var shownProfiles = ""
 
+    /** When the counts were last asked for, so a failed fetch is not repeated every second. */
+    private var statsAskedAt = 0L
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -43,6 +46,12 @@ class MainActivity : Activity() {
         findViewById<ImageView>(R.id.lamp).setOnClickListener { send() }
         findViewById<TextView>(R.id.settings).setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
+        }
+        // Tapping the counts moves to the next period: week, month, year, max, day.
+        findViewById<LinearLayout>(R.id.stats).setOnClickListener {
+            val store = Store(this)
+            store.statsPeriod = (store.statsPeriod + 1) % Lamp.PERIODS.size
+            render()
         }
     }
 
@@ -58,7 +67,13 @@ class MainActivity : Activity() {
                 Lamp.refresh(this)
                 syncPush()
             }
+            fetchStats()
         }
+    }
+
+    private fun fetchStats() {
+        statsAskedAt = System.currentTimeMillis()
+        Lamp.io.execute { Lamp.refreshStats(this) }
     }
 
     override fun onPause() {
@@ -96,6 +111,7 @@ class MainActivity : Activity() {
         hint.visibility = if (other == null) View.VISIBLE else View.GONE
 
         renderTimeline(store)
+        renderStats(store)
 
         val problem = store.lastError
         val status = findViewById<TextView>(R.id.status)
@@ -143,6 +159,50 @@ class MainActivity : Activity() {
             text.text = pair.first
             text.setTextColor(getColor(R.color.muted))
         }
+    }
+
+    /**
+     * The counts at the bottom, for example "week: ● 38 received, ● 27 sent".
+     * Hidden until the server has provided them.
+     */
+    private fun renderStats(store: Store) {
+        // A tap since the last fetch: ask again (at most every 15 seconds).
+        if (store.statsDirty && System.currentTimeMillis() - statsAskedAt > 15000) fetchStats()
+
+        val row = findViewById<LinearLayout>(R.id.stats)
+        val stats = try {
+            JSONObject(store.stats ?: "")
+        } catch (e: Exception) {
+            null
+        }
+        if (stats == null) {
+            row.visibility = View.GONE
+            return
+        }
+        row.visibility = View.VISIBLE
+        if (row.childCount == 0) {
+            val label = TextView(this)
+            label.textSize = 14f
+            label.setTextColor(getColor(R.color.muted))
+            label.setPadding(0, 0, Ui.dp(this, 10), 0)
+            row.addView(label)
+            row.addView(dotRow(14f))
+            row.addView(dotRow(14f))
+            (row.getChildAt(2) as LinearLayout).setPadding(Ui.dp(this, 10), 0, 0, 0)
+        }
+        val period = Lamp.PERIODS[store.statsPeriod.coerceIn(0, Lamp.PERIODS.size - 1)]
+        val received = stats.optJSONObject("other")?.optInt(period, 0) ?: 0
+        val sent = stats.optJSONObject("me")?.optInt(period, 0) ?: 0
+        (row.getChildAt(0) as TextView).text = "$period:"
+        val parts = listOf(Triple(1, "$received received,", store.friendColor), Triple(2, "$sent sent", store.myColor))
+        for ((index, text, dotColor) in parts) {
+            val part = row.getChildAt(index) as LinearLayout
+            (part.getChildAt(0).background as GradientDrawable).setColor(dotColor)
+            val view = part.getChildAt(1) as TextView
+            view.text = text
+            view.setTextColor(getColor(R.color.ink))
+        }
+        row.contentDescription = "$period: $received received, $sent sent. Tap for another period."
     }
 
     /** A row made of a small round dot and a text. */
@@ -242,6 +302,7 @@ class MainActivity : Activity() {
         background {
             val profile = Store(this).profile
             val state = Api.call(this, "ping", null, 8000, profile)
+            fetchStats()
             try {
                 Lamp.applyState(this, state, profile)
             } catch (e: Exception) {

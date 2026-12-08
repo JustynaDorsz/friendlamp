@@ -29,6 +29,8 @@ object Lamp {
         store.clockSkew = skew
         val me = state.optJSONObject("me")
         val mine = me?.optLong("lastPing", 0L) ?: 0L
+        val theirsBefore = store.otherLastPing
+        if (mine != store.myLastPing) store.statsDirty = true
         store.myLastPing = mine
 
         // My own times: the server's list when it sends one, otherwise what this phone has seen.
@@ -47,6 +49,8 @@ object Lamp {
             store.otherLastPing = theirs
             store.history = (other.optJSONArray("history") ?: JSONArray()).toString()
         }
+
+        if (theirs != theirsBefore) store.statsDirty = true
 
         // The most recent tap decides the color: mine or the other person's.
         val latest = maxOf(mine, theirs)
@@ -84,6 +88,7 @@ object Lamp {
         val now = System.currentTimeMillis()
         current.otherName = name
         current.otherLastPing = timestamp
+        current.statsDirty = true
         current.litBy = "other"
         current.litAt = minOf(if (sentAt > 0L) sentAt else now, now)
         val old = try {
@@ -98,6 +103,28 @@ object Lamp {
         current.history = updated.toString()
         changed(context)
         return true
+    }
+
+    /** The periods the counts can show, in the order a tap cycles through them. */
+    val PERIODS = listOf("week", "month", "year", "max", "day")
+
+    /**
+     * Fetches the sent and received counts for the profile in use. Background
+     * thread. An older server without this feature simply leaves them empty.
+     */
+    fun refreshStats(context: Context) {
+        val profile = Store(context).profile
+        val store = Store(context, profile)
+        if (!store.configured) return
+        store.statsDirty = false
+        try {
+            store.stats = Api.call(context, "stats", null, 8000, profile).toString()
+        } catch (e: ApiException) {
+            if (e.status != 404) store.statsDirty = true
+        } catch (e: Exception) {
+            store.statsDirty = true
+        }
+        onChange?.invoke()
     }
 
     /** Reads a stored JSON array of times. */

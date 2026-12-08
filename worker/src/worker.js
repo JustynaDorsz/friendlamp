@@ -9,7 +9,7 @@ import { fcmClientConfig, sendFcm } from "./fcm.js";
 const PING_COOLDOWN_MS = 5000;
 const MAX_DEVICES_PER_PERSON = 5;
 const HISTORY_SHOWN = 20;
-const HISTORY_KEPT = 50;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 let schemaReady = false;
 let vapidCache = null;
@@ -234,12 +234,6 @@ async function handleApi(request, env, url) {
         await db.batch([
           db.prepare(`UPDATE members SET last_ping = ? WHERE pair = ? AND id = ?`).bind(now, pair, id),
           db.prepare(`INSERT INTO pings (pair, person, ts) VALUES (?, ?, ?)`).bind(pair, person, now),
-          db
-            .prepare(
-              `DELETE FROM pings WHERE pair = ?1 AND person = ?2 AND ts <=
-                 (SELECT ts FROM pings WHERE pair = ?1 AND person = ?2 ORDER BY ts DESC LIMIT 1 OFFSET ?3)`
-            )
-            .bind(pair, person, HISTORY_KEPT),
         ]);
         me.last_ping = now;
 
@@ -275,6 +269,31 @@ async function handleApi(request, env, url) {
         sent = results.some(Boolean);
       }
       return json({ ...(await stateFor(db, pair, all, id, key)), sent, repeat });
+    }
+
+    case "/api/stats": {
+      // How many taps each side sent in the last day, week, month, year and in total.
+      const { me, theirs } = sides(await members(db, pair), id);
+      const now = Date.now();
+      const count = async (person) => {
+        const row = await db
+          .prepare(
+            `SELECT COUNT(*) AS total,
+                    COALESCE(SUM(ts >= ?3), 0) AS year,
+                    COALESCE(SUM(ts >= ?4), 0) AS month,
+                    COALESCE(SUM(ts >= ?5), 0) AS week,
+                    COALESCE(SUM(ts >= ?6), 0) AS day
+               FROM pings WHERE pair = ?1 AND person = ?2`
+          )
+          .bind(pair, person, now - 365 * DAY_MS, now - 30 * DAY_MS, now - 7 * DAY_MS, now - DAY_MS)
+          .first();
+        return { day: row.day, week: row.week, month: row.month, year: row.year, max: row.total };
+      };
+      return json({
+        now,
+        me: await count(personKey(me.name)),
+        other: theirs.length ? await count(personKey(theirs[0].name)) : null,
+      });
     }
 
     case "/api/leave": {
