@@ -162,7 +162,7 @@ class MainActivity : Activity() {
     }
 
     /**
-     * The counts at the bottom, for example "week: ● 38 received, ● 27 sent".
+     * The counts at the bottom, for example "this week: ● 38 received, ● 27 sent".
      * Hidden until the server has provided them.
      */
     private fun renderStats(store: Store) {
@@ -193,7 +193,8 @@ class MainActivity : Activity() {
         val period = Lamp.PERIODS[store.statsPeriod.coerceIn(0, Lamp.PERIODS.size - 1)]
         val received = stats.optJSONObject("other")?.optInt(period, 0) ?: 0
         val sent = stats.optJSONObject("me")?.optInt(period, 0) ?: 0
-        (row.getChildAt(0) as TextView).text = "$period:"
+        val name = Lamp.PERIOD_LABELS[period] ?: period
+        (row.getChildAt(0) as TextView).text = "$name:"
         val parts = listOf(Triple(1, "$received received,", store.friendColor), Triple(2, "$sent sent", store.myColor))
         for ((index, text, dotColor) in parts) {
             val part = row.getChildAt(index) as LinearLayout
@@ -202,7 +203,7 @@ class MainActivity : Activity() {
             view.text = text
             view.setTextColor(getColor(R.color.ink))
         }
-        row.contentDescription = "$period: $received received, $sent sent. Tap for another period."
+        row.contentDescription = "$name: $received received, $sent sent. Tap for another period."
     }
 
     /** A row made of a small round dot and a text. */

@@ -5,11 +5,18 @@
 
 import { generateVapidKeys, sendPush } from "./webpush.js";
 import { fcmClientConfig, sendFcm } from "./fcm.js";
+import { rebuildCounts } from "./history.js";
 
 const PING_COOLDOWN_MS = 5000;
 const MAX_DEVICES_PER_PERSON = 5;
 const HISTORY_SHOWN = 20;
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HISTORY_KEPT = 50; // single taps kept per person, for the list of times
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+// Counts are kept per hour. Hours older than this are merged into one "earlier" total.
+const HOURS_KEPT_DAYS = 400;
+// When single taps started being stored (25 November 2026, 13:00 UTC).
+const HISTORY_START_MS = Date.UTC(2026, 10, 25, 13);
 
 let schemaReady = false;
 let vapidCache = null;
@@ -30,8 +37,43 @@ async function ensureSchema(db) {
     db.prepare(`CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)`),
     db.prepare(`CREATE TABLE IF NOT EXISTS pings (pair TEXT NOT NULL, person TEXT NOT NULL, ts INTEGER NOT NULL)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS pings_lookup ON pings (pair, person, ts)`),
+    // How many taps a person sent in each hour (hour = UTC time / one hour; 0 = "earlier").
+    // The counts at the bottom of the app come from here, so single taps can be deleted.
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS hourly (
+         pair TEXT NOT NULL,
+         person TEXT NOT NULL,
+         hour INTEGER NOT NULL,
+         n INTEGER NOT NULL,
+         PRIMARY KEY (pair, person, hour)
+       )`
+    ),
   ]);
+  await startCounting(db);
   schemaReady = true;
+}
+
+// Runs once, when this version is first deployed: fills the hourly counts from
+// the taps still stored, and estimates the ones deleted earlier (see history.js).
+async function startCounting(db) {
+  const claim = await db.prepare(`INSERT OR IGNORE INTO config (key, value) VALUES ('hourly_v1', ?)`).bind("started").run();
+  if (!claim.meta.changes) return; // already done, or another request is doing it
+  const { results } = await db.prepare(`SELECT rowid AS rid, pair, person, ts FROM pings ORDER BY rowid`).all();
+  const { buckets, summary } = rebuildCounts(results, HISTORY_KEPT, HISTORY_START_MS);
+  for (let i = 0; i < buckets.length; i += 40) {
+    await db.batch(
+      buckets.slice(i, i + 40).map((b) =>
+        db
+          .prepare(
+            `INSERT INTO hourly (pair, person, hour, n) VALUES (?, ?, ?, ?)
+               ON CONFLICT (pair, person, hour) DO UPDATE SET n = n + excluded.n`
+          )
+          .bind(b.pair, b.person, b.hour, b.n)
+      )
+    );
+  }
+  await db.prepare(`UPDATE config SET value = ? WHERE key = 'hourly_v1'`).bind(JSON.stringify(summary)).run();
+  console.log("counting started", JSON.stringify(summary));
 }
 
 // The notification signing keys are created on first use and kept in the database.
@@ -234,6 +276,33 @@ async function handleApi(request, env, url) {
         await db.batch([
           db.prepare(`UPDATE members SET last_ping = ? WHERE pair = ? AND id = ?`).bind(now, pair, id),
           db.prepare(`INSERT INTO pings (pair, person, ts) VALUES (?, ?, ?)`).bind(pair, person, now),
+          // Count it in its hour.
+          db
+            .prepare(
+              `INSERT INTO hourly (pair, person, hour, n) VALUES (?, ?, ?, 1)
+                 ON CONFLICT (pair, person, hour) DO UPDATE SET n = n + 1`
+            )
+            .bind(pair, person, Math.floor(now / HOUR_MS)),
+          // Single taps are only needed for the list of recent times: keep the newest ones.
+          db
+            .prepare(
+              `DELETE FROM pings WHERE pair = ?1 AND person = ?2 AND ts <=
+                 (SELECT ts FROM pings WHERE pair = ?1 AND person = ?2 ORDER BY ts DESC LIMIT 1 OFFSET ?3)`
+            )
+            .bind(pair, person, HISTORY_KEPT),
+          // Hours from long ago are merged into one "earlier" total.
+          db
+            .prepare(
+              `INSERT INTO hourly (pair, person, hour, n)
+                 SELECT pair, person, 0, SUM(n) FROM hourly
+                  WHERE pair = ?1 AND person = ?2 AND hour > 0 AND hour < ?3
+                  GROUP BY pair, person
+                 ON CONFLICT (pair, person, hour) DO UPDATE SET n = n + excluded.n`
+            )
+            .bind(pair, person, Math.floor((now - HOURS_KEPT_DAYS * DAY_MS) / HOUR_MS)),
+          db
+            .prepare(`DELETE FROM hourly WHERE pair = ?1 AND person = ?2 AND hour > 0 AND hour < ?3`)
+            .bind(pair, person, Math.floor((now - HOURS_KEPT_DAYS * DAY_MS) / HOUR_MS)),
         ]);
         me.last_ping = now;
 
@@ -272,20 +341,35 @@ async function handleApi(request, env, url) {
     }
 
     case "/api/stats": {
-      // How many taps each side sent in the last day, week, month, year and in total.
+      // How many taps each side sent today, this week, this month, this year and in total.
+      // The app says where each period starts (in its own time zone) with `since`;
+      // without it the periods are the last 24 hours, 7, 30 and 365 days.
       const { me, theirs } = sides(await members(db, pair), id);
       const now = Date.now();
+      const since = body.since && typeof body.since === "object" ? body.since : {};
+      const startHour = (period, fallbackMs) => {
+        const given = Number(since[period]);
+        const start = Number.isFinite(given) && given > 0 && given <= now ? given : now - fallbackMs;
+        // Period starts fall on a full hour; rounding absorbs a phone clock that is slightly off.
+        return Math.round(start / HOUR_MS);
+      };
+      const from = {
+        day: startHour("day", DAY_MS),
+        week: startHour("week", 7 * DAY_MS),
+        month: startHour("month", 30 * DAY_MS),
+        year: startHour("year", 365 * DAY_MS),
+      };
       const count = async (person) => {
         const row = await db
           .prepare(
-            `SELECT COUNT(*) AS total,
-                    COALESCE(SUM(ts >= ?3), 0) AS year,
-                    COALESCE(SUM(ts >= ?4), 0) AS month,
-                    COALESCE(SUM(ts >= ?5), 0) AS week,
-                    COALESCE(SUM(ts >= ?6), 0) AS day
-               FROM pings WHERE pair = ?1 AND person = ?2`
+            `SELECT COALESCE(SUM(n), 0) AS total,
+                    COALESCE(SUM(CASE WHEN hour >= ?3 THEN n ELSE 0 END), 0) AS year,
+                    COALESCE(SUM(CASE WHEN hour >= ?4 THEN n ELSE 0 END), 0) AS month,
+                    COALESCE(SUM(CASE WHEN hour >= ?5 THEN n ELSE 0 END), 0) AS week,
+                    COALESCE(SUM(CASE WHEN hour >= ?6 THEN n ELSE 0 END), 0) AS day
+               FROM hourly WHERE pair = ?1 AND person = ?2`
           )
-          .bind(pair, person, now - 365 * DAY_MS, now - 30 * DAY_MS, now - 7 * DAY_MS, now - DAY_MS)
+          .bind(pair, person, from.year, from.month, from.week, from.day)
           .first();
         return { day: row.day, week: row.week, month: row.month, year: row.year, max: row.total };
       };

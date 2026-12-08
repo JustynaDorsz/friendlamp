@@ -108,6 +108,44 @@ object Lamp {
     /** The periods the counts can show, in the order a tap cycles through them. */
     val PERIODS = listOf("week", "month", "year", "max", "day")
 
+    /** How each period is written on the screen. */
+    val PERIOD_LABELS = mapOf(
+        "week" to "this week",
+        "month" to "this month",
+        "year" to "this year",
+        "max" to "max",
+        "day" to "today"
+    )
+
+    /**
+     * Where today, this week (from Monday), this month and this year begin on
+     * this phone's calendar, as server times.
+     */
+    private fun periodStarts(skew: Long): JSONObject {
+        val start = Calendar.getInstance()
+        start.set(Calendar.HOUR_OF_DAY, 0)
+        start.set(Calendar.MINUTE, 0)
+        start.set(Calendar.SECOND, 0)
+        start.set(Calendar.MILLISECOND, 0)
+        val day = start.timeInMillis
+
+        val week = start.clone() as Calendar
+        // Calendar.MONDAY is 2 and SUNDAY is 1: days since Monday.
+        week.add(Calendar.DAY_OF_MONTH, -((week.get(Calendar.DAY_OF_WEEK) + 5) % 7))
+
+        val month = start.clone() as Calendar
+        month.set(Calendar.DAY_OF_MONTH, 1)
+
+        val year = start.clone() as Calendar
+        year.set(Calendar.DAY_OF_YEAR, 1)
+
+        return JSONObject()
+            .put("day", day - skew)
+            .put("week", week.timeInMillis - skew)
+            .put("month", month.timeInMillis - skew)
+            .put("year", year.timeInMillis - skew)
+    }
+
     /**
      * Fetches the sent and received counts for the profile in use. Background
      * thread. An older server without this feature simply leaves them empty.
@@ -118,7 +156,8 @@ object Lamp {
         if (!store.configured) return
         store.statsDirty = false
         try {
-            store.stats = Api.call(context, "stats", null, 8000, profile).toString()
+            val body = JSONObject().put("since", periodStarts(store.clockSkew))
+            store.stats = Api.call(context, "stats", body, 8000, profile).toString()
         } catch (e: ApiException) {
             if (e.status != 404) store.statsDirty = true
         } catch (e: Exception) {
